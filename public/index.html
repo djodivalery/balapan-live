@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Balapan Lari Kota Malam Live</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+  <script type="importmap">
+    { "imports": { "three": "/three/build/three.module.js", "three/addons/": "/three/examples/jsm/" } }
+  </script>
+</head>
+<body>
+  <div id="scene"></div>
+
+  <div id="hud">
+    <header id="topbar">
+      <div class="brand">
+        <div class="brand-title">🏃 BALAPAN MALAM LIVE</div>
+        <div class="brand-sub">Ketik 1-4 / warna • Tap Like = Ngebut • Gift = Roket/Pisang/Petir!</div>
+      </div>
+      <div class="stats">
+        <div class="stat"><span>👀</span><b id="viewers">0</b></div>
+        <div class="stat"><span>🏁</span><b id="round">R1</b></div>
+        <div class="stat"><span>⏱️</span><b id="timer">0s</b></div>
+      </div>
+    </header>
+
+    <div id="race-track-hud">
+      <div class="rt-head">
+        <span id="rt-status">🏁 LINTASAN KOTA 100M</span>
+        <span id="rt-leader">Memimpin: -</span>
+      </div>
+      <div class="rt-bar">
+        <div class="rt-finish">🏁</div>
+        <div id="rt-markers"></div>
+      </div>
+    </div>
+
+    <aside id="leaderboard" class="panel">
+      <h3>🏅 Top Suporter</h3>
+      <ol id="lb-list"></ol>
+    </aside>
+
+    <aside id="standings" class="panel">
+      <h3>🏆 Posisi & Juara</h3>
+      <ul id="stand-list"></ul>
+    </aside>
+
+    <div id="countdown" class="hidden">3</div>
+
+    <div id="bubble" class="hidden">
+      <div class="bubble-to" id="bubble-to"></div>
+      <div class="bubble-text" id="bubble-text"></div>
+    </div>
+
+    <section id="bottom">
+      <div id="chat"></div>
+      <div id="team-board"></div>
+    </section>
+
+    <div id="toasts"></div>
+
+    <div id="gift-banner" class="hidden">
+      <div class="gb-crown" id="gb-title">👑 GIFT SPECIAL! 👑</div>
+      <div class="gb-name" id="gb-name"></div>
+      <div class="gb-gift" id="gb-gift"></div>
+    </div>
+
+    <div id="winner-banner" class="hidden">
+      <div class="wb-tag">🏁 GARIS FINISH! JUARA RONDE <span id="wb-round">1</span> 🏁</div>
+      <div class="wb-team" id="wb-team"></div>
+      <div class="wb-sub" id="wb-sub"></div>
+      <div class="wb-mvp" id="wb-mvp"></div>
+    </div>
+
+    <button id="sound-btn" type="button" class="hidden">🔇 Klik untuk aktifkan suara</button>
+    <div id="conn" class="hidden"></div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script type="module" src="game.js"></script>
+</body>
+</html>

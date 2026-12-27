@@ -1,0 +1,185 @@
+// Server utama Balapan Lari Jalanan Kota Malam: membaca komentar/gift/like TikTok Live,
+// meneruskannya ke overlay game 3D (Browser Source di Microsoft Edge / TikTok Live Studio / OBS).
+import 'dotenv/config';
+import express from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Server } from 'socket.io';
+import { TikTokLiveConnection, WebcastEvent } from 'tiktok-live-connector';
+import { TEAMS, resolveGiftItem } from './teams.js';
+import { replyBatch, aiEnabled, aiProvider, aiModel, sellerName } from './responder.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT || 3000);
+
+const app = express();
+app.get('/favicon.ico', (_q, r) => r.status(204).end());
+app.use(express.static(path.join(__dirname, 'public')));
+app.use('/three', express.static(path.join(__dirname, 'node_modules/three')));
+const server = http.createServer(app);
+const io = new Server(server);
+
+// ---------------- Antrian komentar -> Komentator (batch) ----------------
+const pending = [];
+const lastSeen = new Map();
+const COOLDOWN_MS = 900;
+const MAX_BACKLOG = 14;
+const BATCH = 6;
+let seq = 0;
+let busy = false;
+
+function onChat({ uniqueId, nickname, comment, avatar }) {
+  comment = String(comment || '').trim().slice(0, 200);
+  if (!comment) return;
+  const user = uniqueId || nickname || 'penonton';
+  const name = (nickname || uniqueId || 'kak').slice(0, 24);
+  io.emit('chat', { user, nickname: name, comment, avatar });
+
+  const now = Date.now();
+  if (now - (lastSeen.get(user) || 0) < COOLDOWN_MS) return;
+  lastSeen.set(user, now);
+  pending.push({ id: String(++seq), user, nickname: name, comment, avatar });
+  while (pending.length > MAX_BACKLOG) pending.shift();
+  pump();
+}
+
+async function pump() {
+  if (busy || pending.length === 0) return;
+  busy = true;
+  const batch = pending.splice(0, BATCH);
+  try {
+    const replies = await replyBatch(batch);
+    for (const c of batch) {
+      const r = replies.get(c.id);
+      if (!r) continue;
+      io.emit('reply', { user: c.user, nickname: c.nickname, avatar: c.avatar, comment: c.comment, ...r });
+    }
+  } finally {
+    busy = false;
+  }
+}
+setInterval(pump, 250);
+
+// ---------------- Koneksi TikTok Live ----------------
+let conn = null;
+let status = { state: 'idle', username: process.env.TIKTOK_USERNAME || '', message: 'Belum terhubung' };
+const publicStatus = () => ({ ...status, ai: aiEnabled(), provider: aiProvider(), model: aiModel, seller: sellerName });
+const setStatus = (s) => {
+  status = { ...status, ...s };
+  io.emit('status', publicStatus());
+  console.log('[TikTok]', status.state, status.message);
+};
+
+const userOf = (d) => ({
+  uniqueId: d?.user?.uniqueId || d?.user?.displayId || d?.user?.id || d?.uniqueId || d?.user?.nickname,
+  nickname: d?.user?.nickname || d?.user?.displayId || d?.nickname || d?.user?.uniqueId,
+  avatar: d?.user?.avatarThumb?.url?.[0] || d?.user?.profilePicture?.url?.[0] || d?.user?.profilePicture?.urls?.[0] || d?.profilePictureUrl || '',
+});
+
+async function connectTikTok(username, retry = 0) {
+  username = String(username || '').replace(/^@/, '').trim();
+  if (!username) return setStatus({ state: 'error', message: 'Username kosong' });
+  await disconnectTikTok();
+  setStatus({ state: 'connecting', username, message: `Menghubungkan ke @${username}...` });
+  const hasSession = process.env.TIKTOK_SESSION_ID && process.env.TIKTOK_TARGET_IDC;
+  conn = new TikTokLiveConnection(username, {
+    enableExtendedGiftInfo: true,
+    ...(process.env.EULER_API_KEY ? { apiKey: process.env.EULER_API_KEY } : {}),
+    ...(hasSession ? {
+      authenticateWs: true,
+      session: { cookie: { type: 'cookie', value: { sessionId: process.env.TIKTOK_SESSION_ID, ttTargetIdc: process.env.TIKTOK_TARGET_IDC } } },
+    } : {}),
+  });
+
+  let wsLogged = false;
+  conn.on('websocketConnected', () => console.log('[TikTok] WebSocket terbuka!'));
+  conn.on(WebcastEvent.CHAT, (d) => {
+    const u = userOf(d);
+    const comment = d?.comment ?? d?.content;
+    console.log('[CHAT]', u.nickname || u.uniqueId, ':', comment);
+    onChat({ ...u, comment });
+  });
+  conn.on(WebcastEvent.LIKE, (d) => {
+    if (!wsLogged) { wsLogged = true; console.log('[TikTok] Data live masuk (LIKE)'); }
+    io.emit('like', { ...userOf(d), count: Number(d?.likeCount ?? d?.count ?? 1), total: Number(d?.totalLikeCount ?? d?.total ?? 0) });
+  });
+  conn.on(WebcastEvent.GIFT, (d) => {
+    const isStreak = (d?.gift?.type ?? d?.giftType) === 1;
+    if (isStreak && !d?.repeatEnd) return;
+    const count = Number(d?.repeatCount || 1);
+    const unitDiamonds = Number(d?.extendedGiftInfo?.diamond_count ?? d?.giftDetails?.diamondCount ?? d?.gift?.diamondCount ?? d?.diamondCount ?? 1);
+    const diamonds = unitDiamonds * count;
+    const giftName = d?.extendedGiftInfo?.name || d?.giftDetails?.giftName || d?.gift?.name || d?.giftName || 'Gift';
+    const u = userOf(d);
+    const itemType = resolveGiftItem(diamonds);
+    console.log('[GIFT]', u.nickname || u.uniqueId, giftName, diamonds, '->', itemType);
+    io.emit('gift', { ...u, giftName, count, diamonds, itemType });
+  });
+  conn.on(WebcastEvent.MEMBER, (d) => io.emit('member', userOf(d)));
+  conn.on(WebcastEvent.FOLLOW, (d) => io.emit('follow', userOf(d)));
+  conn.on(WebcastEvent.SHARE, (d) => io.emit('share', userOf(d)));
+  conn.on(WebcastEvent.ROOM_USER, (d) => {
+    const count = Number(d?.viewerCount ?? d?.total ?? d?.totalUser ?? 0);
+    if (!wsLogged) { wsLogged = true; console.log('[TikTok] Data live masuk (penonton:', count, ')'); }
+    io.emit('viewers', { count });
+  });
+  conn.on(WebcastEvent.STREAM_END, () => setStatus({ state: 'ended', message: 'Live telah berakhir' }));
+  conn.on('disconnected', () => { if (status.state === 'connected') setStatus({ state: 'disconnected', message: 'Terputus dari live' }); });
+  conn.on('error', (e) => console.warn('[TikTok] error:', e?.message || e));
+
+  try {
+    const st = await conn.connect();
+    setStatus({ state: 'connected', message: `Terhubung ke live @${username} (room ${st.roomId})` });
+  } catch (e) {
+    const msg = e?.message || String(e);
+    if (msg.includes('DEVICE_BLOCKED') && retry < 2) {
+      console.log('[TikTok] DEVICE_BLOCKED, mencoba ulang...');
+      return connectTikTok(username, retry + 1);
+    }
+    setStatus({ state: 'error', message: `Gagal terhubung: ${msg}. Pastikan akun sedang LIVE.` });
+  }
+}
+
+async function disconnectTikTok() {
+  if (!conn) return;
+  try { await conn.disconnect(); } catch {}
+  conn.removeAllListeners?.();
+  conn = null;
+}
+
+// ---------------- Socket.io: overlay & panel kontrol ----------------
+io.on('connection', (socket) => {
+  socket.emit('init', { teams: TEAMS, status: publicStatus() });
+  socket.on('tiktok:connect', (u) => connectTikTok(u));
+  socket.on('tiktok:disconnect', async () => { await disconnectTikTok(); setStatus({ state: 'idle', message: 'Diputus manual' }); });
+  // Simulasi (uji coba tanpa live)
+  socket.on('sim:chat', (d) => onChat({ uniqueId: d.user, nickname: d.user, comment: d.comment }));
+  socket.on('sim:like', (d) => io.emit('like', { uniqueId: d.user, nickname: d.user, count: d.count || 15 }));
+  socket.on('sim:gift', (d) => {
+    const diamonds = Number(d.diamonds || 1);
+    const itemType = resolveGiftItem(diamonds, d.itemType);
+    io.emit('gift', {
+      uniqueId: d.user,
+      nickname: d.user,
+      giftName: d.giftName || 'Gift',
+      count: 1,
+      diamonds,
+      itemType,
+      teamId: d.teamId || '',
+    });
+  });
+  socket.on('sim:follow', (d) => io.emit('follow', { uniqueId: d.user, nickname: d.user }));
+  socket.on('sim:share', (d) => io.emit('share', { uniqueId: d.user, nickname: d.user }));
+  socket.on('sim:obstacle', () => io.emit('obstacle:spawn'));
+  socket.on('game:nextRace', () => io.emit('game:nextRace'));
+  socket.on('game:reset', () => io.emit('game:reset'));
+});
+
+server.listen(PORT, () => {
+  console.log(`\n🏁 Balapan Lari Live berjalan di http://localhost:${PORT}`);
+  console.log(`   Overlay game : http://localhost:${PORT}/`);
+  console.log(`   Panel kontrol: http://localhost:${PORT}/control.html`);
+  console.log(`   AI Komentator: ${aiEnabled() ? 'AKTIF - ' + aiProvider() + ' (' + aiModel + ')' : 'NONAKTIF (pakai kata kunci cepat)'}\n`);
+  if (status.username) connectTikTok(status.username);
+});
